@@ -1,6 +1,9 @@
 /**
  * Marlin 3D Printer Firmware
- * Copyright (c) 2019 MarlinFirmware [https://github.com/MarlinFirmware/Marlin]
+ * Copyright (c) 2020 MarlinFirmware [https://github.com/MarlinFirmware/Marlin]
+ *
+ * Based on Sprinter and grbl.
+ * Copyright (c) 2011 Camiel Gubbels / Erik van der Zalm
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -23,8 +26,8 @@
 
 #include "touch.h"
 
-#include "../ultralcd.h"  // for ui methods
-#include "../menu/menu_item.h" // for touch_screen_calibration
+#include "../marlinui.h"  // for ui methods
+#include "../menu/menu_item.h" // for MSG_FIRST_FAN_SPEED
 
 #include "../../module/temperature.h"
 #include "../../module/planner.h"
@@ -35,33 +38,38 @@
 
 #include "tft.h"
 
+#if ENABLED(NOVIN3DP_GALAXY_UI)
+  #include "galaxy/gx_core.h"
+#endif
+
+Touch touch;
+
 bool Touch::enabled = true;
 int16_t Touch::x, Touch::y;
 touch_control_t Touch::controls[];
 touch_control_t *Touch::current_control;
+touch_event_t Touch::touch_event;
 uint16_t Touch::controls_count;
-millis_t Touch::now = 0;
-millis_t Touch::time_to_hold;
-millis_t Touch::repeat_delay;
-millis_t Touch::touch_time;
-TouchControlType  Touch::touch_control_type = NONE;
-touch_calibration_t Touch::calibration;
-#if ENABLED(TOUCH_SCREEN_CALIBRATION)
-  calibrationState Touch::calibration_state = CALIBRATION_NONE;
-  touch_calibration_point_t Touch::calibration_points[4];
-#endif
-#if HAS_RESUME_CONTINUE
-  extern bool wait_for_user;
+millis_t Touch::next_touch_ms = 0,
+         Touch::time_to_hold,
+         Touch::repeat_delay,
+         Touch::nada_start_ms;
+bool Touch::repeat_started; // = false
+TouchControlType Touch::touch_control_type = NONE;
+#if HAS_DISPLAY_SLEEP
+  millis_t Touch::next_sleep_ms; // = 0
 #endif
 
+// Called again by reinit_lcd(), so don't reset calibration here. That would
+// discard the values loaded from EEPROM. See MarlinSettings::reset().
 void Touch::init() {
-  calibration_reset();
   reset();
-  io.Init();
+  io.init();
+  TERN_(HAS_DISPLAY_SLEEP, wakeUp());
   enable();
 }
 
-void Touch::add_control(TouchControlType type, uint16_t x, uint16_t y, uint16_t width, uint16_t height, int32_t data) {
+void Touch::add_control(TouchControlType type, uint16_t x, uint16_t y, uint16_t width, uint16_t height, intptr_t data, int32_t index) {
   if (controls_count == MAX_CONTROLS) return;
 
   controls[controls_count].type = type;
@@ -70,247 +78,417 @@ void Touch::add_control(TouchControlType type, uint16_t x, uint16_t y, uint16_t 
   controls[controls_count].width = width;
   controls[controls_count].height = height;
   controls[controls_count].data = data;
+  controls[controls_count].index = index;
   controls_count++;
 }
 
 void Touch::idle() {
-  uint16_t i;
-  int16_t _x, _y;
-
   if (!enabled) return;
 
-  if (now == millis()) return;
-  now = millis();
+  // Return if Touch::idle is called within the same millisecond
+  const millis_t now = millis();
+  if (now == next_touch_ms) return;
+  next_touch_ms = now;
 
-  if (get_point(&_x, &_y)) {
-    #if HAS_RESUME_CONTINUE
-      // UI is waiting for a click anywhere?
-      if (wait_for_user) {
-        touch_control_type = CLICK;
-        ui.lcd_clicked = true;
-        return;
-      }
-    #endif
+  // Get the point where the screen is touched
+  int16_t _x, _y;
+  const bool is_touched = get_point(&_x, &_y);
 
-    #if LCD_TIMEOUT_TO_STATUS
-      ui.return_to_status_ms = now + LCD_TIMEOUT_TO_STATUS;
-    #endif
-
-    if (touch_time) {
-      #if ENABLED(TOUCH_SCREEN_CALIBRATION)
-        if (touch_control_type == NONE && ELAPSED(now, touch_time + TOUCH_SCREEN_HOLD_TO_CALIBRATE_MS) && ui.on_status_screen())
-          ui.goto_screen(touch_screen_calibration);
-      #endif
-      return;
-    }
-
-    if (time_to_hold == 0) time_to_hold = now + MINIMUM_HOLD_TIME;
-    if (PENDING(now, time_to_hold)) return;
-
-    if (x != 0 && y != 0) {
-      if (current_control) {
-        if (WITHIN(x, current_control->x - FREE_MOVE_RANGE, current_control->x + current_control->width + FREE_MOVE_RANGE) && WITHIN(y, current_control->y - FREE_MOVE_RANGE, current_control->y + current_control->height + FREE_MOVE_RANGE)) {
-          NOLESS(x, current_control->x);
-          NOMORE(x, current_control->x + current_control->width);
-          NOLESS(y, current_control->y);
-          NOMORE(y, current_control->y + current_control->height);
-          touch(current_control);
-        }
-        else {
-          current_control = NULL;
-        }
-      }
-      else {
-        for (i = 0; i < controls_count; i++) {
-          if ((WITHIN(x, controls[i].x, controls[i].x + controls[i].width) && WITHIN(y, controls[i].y, controls[i].y + controls[i].height)) || (TERN(TOUCH_SCREEN_CALIBRATION, controls[i].type == CALIBRATE, false))) {
-            touch_control_type = controls[i].type;
-            touch(&controls[i]);
-            break;
-          }
-        }
-      }
-
-      if (current_control == NULL)
-        touch_time = now;
-    }
-    x = _x;
-    y = _y;
-  }
-  else {
+  // If no touch is occurring then reset all touch info and exit
+  if (!is_touched) {
     x = y = 0;
-    current_control = NULL;
-    touch_time = 0;
+    current_control = nullptr;
+    nada_start_ms = 0;
     touch_control_type = NONE;
     time_to_hold = 0;
-    repeat_delay = TOUCH_REPEAT_DELAY;
+    repeat_delay = MINIMUM_HOLD_TIME;
+    repeat_started = false;
+    return;
   }
+
+  // A new touch or a drag...
+
+  #if HAS_RESUME_CONTINUE
+    // UI is waiting for a click anywhere?
+    if (marlin.wait_for_user) {
+      touch_control_type = CLICK;
+      ui.lcd_clicked = true;
+      if (ui.external_control) marlin.user_resume();
+      return;
+    }
+  #endif
+
+  ui.reset_status_timeout(now);
+
+  // If nada_start_ms is set, a touch outside of controls is being held down.
+  // With TOUCH_SCREEN_CALIBRATION a long hold (2.5s by default) opens to the calibration screen.
+  // As long as this non-action touch is still held down, return.
+  if (nada_start_ms) {
+    #if ENABLED(TOUCH_SCREEN_CALIBRATION)
+      if (touch_control_type == NONE && ELAPSED(now, nada_start_ms, TOUCH_SCREEN_HOLD_TO_CALIBRATE_MS) && ui.on_status_screen())
+        ui.goto_screen(touch_screen_calibration);
+    #endif
+    return;
+  }
+
+  // First time touched, ignore the control for a tiny interval as a debounce
+  if (time_to_hold == 0) time_to_hold = now + MINIMUM_HOLD_TIME;
+
+  // For a held control ignore the continuing touch until time elapses
+  // to prevent spamming controls.
+  // This timestamp will be updated as controls are held down.
+  if (PENDING(now, time_to_hold)) return;
+
+  // Was a previous point recorded? Then we are dragging, maybe in a control.
+  if (x != 0 && y != 0) {
+    // If a control was set by hold() keep sliding it until its bounds are exited
+    if (current_control) {
+      if (WITHIN(x, current_control->x - FREE_MOVE_RANGE, current_control->x + current_control->width + FREE_MOVE_RANGE) && WITHIN(y, current_control->y - FREE_MOVE_RANGE, current_control->y + current_control->height + FREE_MOVE_RANGE)) {
+        LIMIT(x, current_control->x, current_control->x + current_control->width);
+        LIMIT(y, current_control->y, current_control->y + current_control->height);
+        touch(current_control);
+      }
+      else
+        current_control = nullptr;
+    }
+    else {
+      // Initiate a touch on the first control containing the touch position.
+      // If this is a button the touch initiates the action on the button.
+      // TODO: Apply standard UI practice for Tap events:
+      //  - Take a short press-and-release as a Tap.
+      //  - If more taps occur before "tap detect time" elapses, increment taps counter.
+      //  - When "tap detect time" elapses activate the button, sending the number of taps.
+      for (uint16_t i = 0; i < controls_count; ++i) {
+        auto &c = controls[i];
+        if ((WITHIN(x, c.x, c.x + c.width) && WITHIN(y, c.y, c.y + c.height)) || TERN0(TOUCH_SCREEN_CALIBRATION, c.type == CALIBRATE)) {
+          touch_control_type = c.type;
+          #if ALL(NOVIN3DP_GALAXY_UI, GALAXY_TOUCH_BEEP)
+            if (c.type != CALIBRATE) gx_touch_beep();  // One beep per new touch, not on auto-repeat
+          #endif
+          touch(&c);
+          break;
+        }
+      }
+    }
+
+    if (!current_control) nada_start_ms = next_millis(now);
+  }
+
+  // Update previous point in continuing touch or drag
+  x = _x;
+  y = _y;
 }
 
-void Touch::touch(touch_control_t *control) {
+// Handle a touch, repeat-touch, or drag in a control
+void Touch::touch(touch_control_t * const control) {
   switch (control->type) {
+
     #if ENABLED(TOUCH_SCREEN_CALIBRATION)
+      // During touch calibration just intercept the whole screen
       case CALIBRATE:
-        ui.refresh();
-
-        if (calibration_state < CALIBRATION_SUCCESS) {
-          calibration_points[calibration_state].x = int16_t(control->data >> 16);
-          calibration_points[calibration_state].y = int16_t(control->data & 0xFFFF);
-          calibration_points[calibration_state].raw_x = x;
-          calibration_points[calibration_state].raw_y = y;
-        }
-
-        switch (calibration_state) {
-          case CALIBRATION_POINT_1: calibration_state = CALIBRATION_POINT_2; break;
-          case CALIBRATION_POINT_2: calibration_state = CALIBRATION_POINT_3; break;
-          case CALIBRATION_POINT_3: calibration_state = CALIBRATION_POINT_4; break;
-          case CALIBRATION_POINT_4:
-            if (validate_precision_x(0, 1) && validate_precision_x(2, 3) && validate_precision_y(0, 2) && validate_precision_y(1, 3)) {
-              calibration_state = CALIBRATION_SUCCESS;
-              calibration.x = ((calibration_points[2].x - calibration_points[0].x) << 17) / (calibration_points[3].raw_x + calibration_points[2].raw_x - calibration_points[1].raw_x - calibration_points[0].raw_x);
-              calibration.y = ((calibration_points[1].y - calibration_points[0].y) << 17) / (calibration_points[3].raw_y - calibration_points[2].raw_y + calibration_points[1].raw_y - calibration_points[0].raw_y);
-              calibration.offset_x = calibration_points[0].x - int16_t(((calibration_points[0].raw_x + calibration_points[1].raw_x) * calibration.x) >> 17);
-              calibration.offset_y = calibration_points[0].y - int16_t(((calibration_points[0].raw_y + calibration_points[2].raw_y) * calibration.y) >> 17);
-              calibration.orientation = TOUCH_LANDSCAPE;
-            }
-            else if (validate_precision_y(0, 1) && validate_precision_y(2, 3) && validate_precision_x(0, 2) && validate_precision_x(1, 3)) {
-              calibration_state = CALIBRATION_SUCCESS;
-              calibration.x = ((calibration_points[2].x - calibration_points[0].x) << 17) / (calibration_points[3].raw_y + calibration_points[2].raw_y - calibration_points[1].raw_y - calibration_points[0].raw_y);
-              calibration.y = ((calibration_points[1].y - calibration_points[0].y) << 17) / (calibration_points[3].raw_x - calibration_points[2].raw_x + calibration_points[1].raw_x - calibration_points[0].raw_x);
-              calibration.offset_x = calibration_points[0].x - int16_t(((calibration_points[0].raw_y + calibration_points[1].raw_y) * calibration.x) >> 17);
-              calibration.offset_y = calibration_points[0].y - int16_t(((calibration_points[0].raw_x + calibration_points[2].raw_x) * calibration.y) >> 17);
-              calibration.orientation = TOUCH_PORTRAIT;
-            }
-            else {
-              calibration_state = CALIBRATION_FAIL;
-              calibration_reset();
-            }
-
-            if (calibration_state == CALIBRATION_SUCCESS) {
-              SERIAL_ECHOLN("Touch screen calibration completed");
-              SERIAL_ECHOLNPAIR("TOUCH_CALIBRATION_X ", calibration.x);
-              SERIAL_ECHOLNPAIR("TOUCH_CALIBRATION_Y ", calibration.y);
-              SERIAL_ECHOLNPAIR("TOUCH_OFFSET_X ", calibration.offset_x);
-              SERIAL_ECHOLNPAIR("TOUCH_OFFSET_Y ", calibration.offset_y);
-              SERIAL_ECHO("TOUCH_ORIENTATION "); if (calibration.orientation == TOUCH_LANDSCAPE) SERIAL_ECHOLN("TOUCH_LANDSCAPE"); else SERIAL_ECHOLN("TOUCH_PORTRAIT");
-            }
-            break;
-          default: break;
-        }
+        if (touch_calibration.handleTouch(x, y)) ui.refresh();
         break;
-    #endif // TOUCH_SCREEN_CALIBRATION
-
-    case MENU_SCREEN: ui.goto_screen((screenFunc_t)control->data); break;
-    case BACK: ui.goto_previous_screen(); break;
-    case CLICK: ui.lcd_clicked = true; break;
-    #if HAS_RESUME_CONTINUE
-      case RESUME_CONTINUE: extern bool wait_for_user; wait_for_user = false; break;
     #endif
-    case CANCEL:  ui.encoderPosition = 0; ui.selection = false; ui.lcd_clicked = true; break;
-    case CONFIRM: ui.encoderPosition = 1; ui.selection = true; ui.lcd_clicked = true; break;
+
+    // A control that activates a menu item screen
+    case MENU_SCREEN: ui.goto_screen(screenFunc_t(control->data)); break;
+
+    // Back Control
+    case BACK: ui.goto_previous_screen(); break;
+
+    // Set the encoder position to highlight the menu item but not activate it
     case MENU_ITEM: ui.encoderPosition = control->data; ui.refresh(); break;
+
+    // Move encoder to a menu item and simulate a click.
+    // Highlighted menu items have this type to indicate a touch will activate it.
+    case MENU_CLICK:
+      TERN_(SINGLE_TOUCH_NAVIGATION, ui.encoderPosition = control->data);
+      // Effectively ignore the touch until it is released
+      time_to_hold = next_touch_ms + 2000;
+      // fall thru
+
+    // Tap to Continue. e.g., Anywhere on the whole screen.
+    case CLICK: ui.lcd_clicked = true; break;
+
+    // Tap on button with 'true' selection
+    case CONFIRM: ui.encoderPosition = 1; ui.selection = true; ui.lcd_clicked = true; break;
+    // Tap on butto with 'false' selection
+    case CANCEL_ITEM: ui.encoderPosition = 0; ui.selection = false; ui.lcd_clicked = true; break;
+
+    // Specifically, Click to Continue
+    #if HAS_RESUME_CONTINUE
+      case RESUME_CONTINUE: marlin.user_resume(); break;
+    #endif
+
+    // Page Up button
     case PAGE_UP:
-      encoderTopLine = encoderTopLine > LCD_HEIGHT ? encoderTopLine - LCD_HEIGHT : 0;
+      menuTopIndex = menuTopIndex > LCD_HEIGHT ? menuTopIndex - LCD_HEIGHT : 0;
       ui.encoderPosition = ui.encoderPosition > LCD_HEIGHT ? ui.encoderPosition - LCD_HEIGHT : 0;
       ui.refresh();
       break;
+    // Page Down button
     case PAGE_DOWN:
-      encoderTopLine = encoderTopLine + 2 * LCD_HEIGHT < screen_items ? encoderTopLine + LCD_HEIGHT : screen_items - LCD_HEIGHT;
-      ui.encoderPosition = ui.encoderPosition + LCD_HEIGHT < (uint32_t)screen_items ? ui.encoderPosition + LCD_HEIGHT : screen_items;
+      menuTopIndex = (menuTopIndex + 2 * LCD_HEIGHT < screen_items) ? menuTopIndex + LCD_HEIGHT : screen_items - LCD_HEIGHT;
+      ui.encoderPosition = ui.encoderPosition + LCD_HEIGHT < uint32_t(screen_items) ? ui.encoderPosition + LCD_HEIGHT : screen_items;
       ui.refresh();
       break;
-    case SLIDER:    hold(control); ui.encoderPosition = (x - control->x) * control->data / control->width; break;
-    case INCREASE:  hold(control, repeat_delay - 5); TERN(AUTO_BED_LEVELING_UBL, ui.external_control ? ubl.encoder_diff++ : ui.encoderPosition++, ui.encoderPosition++); break;
-    case DECREASE:  hold(control, repeat_delay - 5); TERN(AUTO_BED_LEVELING_UBL, ui.external_control ? ubl.encoder_diff-- : ui.encoderPosition--, ui.encoderPosition--); break;
-    case HEATER:
-      int8_t heater;
-      heater = control->data;
-      ui.clear_lcd();
-      if (heater >= 0) { // HotEnd
-        #if HOTENDS == 1
-          MenuItem_int3::action((const char *)GET_TEXT_F(MSG_NOZZLE), &thermalManager.temp_hotend[0].target, 0, thermalManager.heater_maxtemp[0] - 15, []{ thermalManager.start_watching_hotend(0); });
-        #else
-          MenuItemBase::itemIndex = heater;
-          MenuItem_int3::action((const char *)GET_TEXT_F(MSG_NOZZLE_N), &thermalManager.temp_hotend[heater].target, 0, thermalManager.heater_maxtemp[heater] - 15, []{ thermalManager.start_watching_hotend(MenuItemBase::itemIndex); });
-        #endif
+
+    // A slider is held until the touch ends, no repeat delay
+    case SLIDER:
+      hold(control);
+      ui.encoderPosition = (x - control->x) * control->data / control->width;
+      break;
+
+    // Increase / Decrease controls repeat after the pre-delay, then accelerate
+    case INCREASE: {
+      hold(control, TOUCH_REPEAT_DELAY, true);
+      const int32_t step = control->data > 0 ? control->data : 1;
+      if (ui.external_control) {
+        TERN_(AUTO_BED_LEVELING_UBL, bedlevel.encoder_diff += step);
       }
-      #if HAS_HEATED_BED
-        else if (heater == H_BED) {
-          MenuItem_int3::action((const char *)GET_TEXT_F(MSG_BED), &thermalManager.temp_bed.target, 0, BED_MAXTEMP - 10, thermalManager.start_watching_bed);
-        }
-      #endif
-      #if HAS_HEATED_CHAMBER
-        else if (heater == H_CHAMBER) {
-          MenuItem_int3::action((const char *)GET_TEXT_F(MSG_CHAMBER), &thermalManager.temp_chamber.target, 0, CHAMBER_MAXTEMP - 10, thermalManager.start_watching_chamber);
-        }
-      #endif
-      break;
-    case FAN:
-      ui.clear_lcd();
-      static uint8_t fan, fan_speed;
-      fan = 0;
-      fan_speed = thermalManager.fan_speed[fan];
-      MenuItem_percent::action((const char *)GET_TEXT_F(MSG_FIRST_FAN_SPEED), &fan_speed, 0, 255, []{ thermalManager.set_fan_speed(fan, fan_speed); });
-      break;
+      else
+        ui.encoderPosition += step;
+    } break;
+
+    case DECREASE: {
+      hold(control, TOUCH_REPEAT_DELAY, true);
+      const int32_t step = control->data > 0 ? control->data : 1;
+      if (ui.external_control) {
+        TERN_(AUTO_BED_LEVELING_UBL, bedlevel.encoder_diff -= step);
+      }
+      else
+        ui.encoderPosition -= step; // Relative screens (Move, Babystep) need negative steps. Edit screens constrain.
+    } break;
+
+    // Other controls behave like menu items
+
+    case HEATER: {
+      const int8_t heater = control->data;
+      ui.clear_for_drawing();
+      switch (heater) {
+        default: // Hotend
+          #if HAS_HOTEND
+            #define HOTEND_HEATER(N) TERN0(HAS_MULTI_HOTEND, N)
+            TERN_(HAS_MULTI_HOTEND, MenuItemBase::itemIndex = heater);
+            editable.celsius = thermalManager.degTargetHotend(HOTEND_HEATER(heater));
+            MenuItem_int3::action(GET_TEXT_F(TERN(HAS_MULTI_HOTEND, MSG_NOZZLE_N, MSG_NOZZLE)),
+              &editable.celsius, 0, thermalManager.hotend_max_target(HOTEND_HEATER(heater)),
+              []{ thermalManager.setTargetHotend(editable.celsius, HOTEND_HEATER(MenuItemBase::itemIndex)); }
+            );
+          #endif
+          break;
+
+        #if HAS_HEATED_BED
+          case H_BED:
+            MenuItem_int3::action(GET_TEXT_F(MSG_BED), &thermalManager.temp_bed.target, 0, BED_MAX_TARGET, thermalManager.start_watching_bed);
+            break;
+        #endif
+
+        #if HAS_HEATED_CHAMBER
+          case H_CHAMBER:
+            MenuItem_int3::action(GET_TEXT_F(MSG_CHAMBER), &thermalManager.temp_chamber.target, 0, CHAMBER_MAX_TARGET, thermalManager.start_watching_chamber);
+           break;
+        #endif
+
+        #if HAS_COOLER
+          case H_COOLER:
+            MenuItem_int3::action(GET_TEXT_F(MSG_COOLER), &thermalManager.temp_cooler.target, 0, COOLER_MAX_TARGET, thermalManager.start_watching_cooler);
+           break;
+        #endif
+
+      } // switch
+
+    } break;
+
+    #if HAS_FAN
+      case FAN: {
+        ui.clear_for_drawing();
+        editable.uint8 = fans[0].speed;
+        MenuItem_percent::action(GET_TEXT_F(MSG_FIRST_FAN_SPEED), &editable.uint8, 0, 255, []{
+          thermalManager.set_fan_speed(0, editable.uint8);
+          TERN_(LASER_SYNCHRONOUS_M106_M107, planner.buffer_sync_block(BLOCK_BIT_SYNC_FANS));
+        });
+      } break;
+    #endif
+
     case FEEDRATE:
-      ui.clear_lcd();
-      MenuItem_int3::action((const char *)GET_TEXT_F(MSG_SPEED), &feedrate_percentage, 10, 999);
+      ui.clear_for_drawing();
+      MenuItem_int3::action(GET_TEXT_F(MSG_SPEED), &motion.feedrate_percentage, SPEED_EDIT_MIN, SPEED_EDIT_MAX);
       break;
-    case FLOWRATE:
-      ui.clear_lcd();
-      MenuItemBase::itemIndex = control->data;
-      #if EXTRUDERS == 1
-        MenuItem_int3::action((const char *)GET_TEXT_F(MSG_FLOW), &planner.flow_percentage[MenuItemBase::itemIndex], 10, 999, []{ planner.refresh_e_factor(MenuItemBase::itemIndex); });
-      #else
-        MenuItem_int3::action((const char *)GET_TEXT_F(MSG_FLOW_N), &planner.flow_percentage[MenuItemBase::itemIndex], 10, 999, []{ planner.refresh_e_factor(MenuItemBase::itemIndex); });
-      #endif
+
+    #if HAS_EXTRUDERS
+      case FLOWRATE:
+        ui.clear_for_drawing();
+        MenuItemBase::itemIndex = control->data;
+        MenuItem_int3::action(GET_TEXT_F(TERN(HAS_MULTI_EXTRUDER, MSG_FLOW_N, MSG_FLOW)),
+          &planner.flow_percentage[MenuItemBase::itemIndex], FLOW_EDIT_MIN, FLOW_EDIT_MAX,
+          []{ planner.refresh_e_factor(MenuItemBase::itemIndex); }
+        );
+        break;
+    #endif
+
+    case STOP:
+      ui.goto_screen([]{
+        MenuItem_confirm::select_screen(GET_TEXT_F(MSG_BUTTON_STOP),
+          GET_TEXT_F(MSG_BACK), ui.abort_print, ui.goto_previous_screen,
+          GET_TEXT_F(MSG_STOP_PRINT), FSTR_P(nullptr), FPSTR("?"));
+        });
       break;
 
     #if ENABLED(AUTO_BED_LEVELING_UBL)
-      case UBL: hold(control, UBL_REPEAT_DELAY); ui.encoderPosition += control->data; break;
+      case UBL:
+        hold(control, UBL_REPEAT_DELAY);
+        ui.encoderPosition += control->data;
+        break;
     #endif
 
-    case MOVE_AXIS:
-      ui.goto_screen((screenFunc_t)ui.move_axis_screen);
+    // TODO: TOUCH could receive data to pass to the callback
+    case BUTTON: (screenFunc_t(control->data))(); break;
+    case CALLBACK:
+      touch_event.index = control->index;
+      (touch_handler_t(control->data))(&touch_event);
       break;
 
-    // TODO: TOUCH could receive data to pass to the callback
-    case BUTTON: ((screenFunc_t)control->data)(); break;
+    #if ENABLED(NOVIN3DP_GALAXY_UI)
+      case GX_ACTION:
+        if (control->data & GX_REPEAT) hold(control, TOUCH_REPEAT_DELAY, true);
+        gx_touch(uint16_t(control->data & ~GX_REPEAT));
+        break;
+      case GX_SLIDER:
+        hold(control);   // Keep tracking the finger until the touch ends
+        gx_slider(uint8_t(control->data), uint16_t(uint32_t(constrain(x - int16_t(control->x), 0, int16_t(control->width))) * 1000UL / control->width));
+        break;
+    #endif
 
     default: break;
   }
 }
 
-void Touch::hold(touch_control_t *control, millis_t delay) {
+//
+// Set the control as "held" until the touch is released
+//
+// The first repeat waits TOUCH_REPEAT_PRE_DELAY so a deliberate tap doesn't
+// immediately run away; subsequent repeats use 'delay'. This mirrors keyboard
+// key-repeat: a long wait, then a steady fast interval.
+//
+// With 'accelerate' the interval ramps down by FAST_REPEAT_DECREMENT on each
+// repeat (never below MIN_REPEAT_DELAY) so a long hold speeds up.
+//
+void Touch::hold(touch_control_t * const control, const millis_t delay/*=0*/, const bool accelerate/*=false*/) {
   current_control = control;
   if (delay) {
-    repeat_delay = delay > MIN_REPEAT_DELAY ? delay : MIN_REPEAT_DELAY;
-    time_to_hold = now + repeat_delay;
+    if (!repeat_started) {
+      // First activation of this control: wait out the pre-repeat delay before
+      // repeating at all. Not clamped to MIN_REPEAT_DELAY -- that floor exists
+      // for accelerating controls and would defeat the pre-delay entirely.
+      repeat_started = true;
+      repeat_delay = TOUCH_REPEAT_PRE_DELAY;
+    }
+    else if (accelerate) {
+      // Ramp down from the previous interval, but the pre-delay is not an
+      // interval, so the first accelerated repeat starts from 'delay'.
+      const millis_t prev = repeat_delay == TOUCH_REPEAT_PRE_DELAY ? delay : repeat_delay;
+      repeat_delay = prev > millis_t(MIN_REPEAT_DELAY) + (FAST_REPEAT_DECREMENT)
+                   ? prev - (FAST_REPEAT_DECREMENT) : millis_t(MIN_REPEAT_DELAY);
+    }
+    else
+      repeat_delay = _MAX(delay, millis_t(MIN_REPEAT_DELAY));
+
+    time_to_hold = next_touch_ms + repeat_delay;
   }
   ui.refresh();
 }
 
-bool Touch::get_point(int16_t *x, int16_t *y) {
-  bool is_touched = (calibration.orientation == TOUCH_PORTRAIT ? io.getRawPoint(y, x) : io.getRawPoint(x, y));
+bool Touch::get_point(int16_t * const x, int16_t * const y) {
+  #if ANY(TFT_TOUCH_DEVICE_XPT2046, TFT_TOUCH_DEVICE_GT911)
+    const bool is_touched = TOUCH_PORTRAIT == _TOUCH_ORIENTATION ? io.getRawPoint(y, x) : io.getRawPoint(x, y);
+  #endif
+  #if ENABLED(TFT_TOUCH_DEVICE_XPT2046)
+    #if ENABLED(TOUCH_SCREEN_CALIBRATION)
+      if (is_touched && TOUCH_ORIENTATION_NONE != _TOUCH_ORIENTATION) {
+        *x = int16_t((int32_t(*x) * _TOUCH_CALIBRATION_X) >> 16) + _TOUCH_OFFSET_X;
+        *y = int16_t((int32_t(*y) * _TOUCH_CALIBRATION_Y) >> 16) + _TOUCH_OFFSET_Y;
+      }
+    #else
+      *x = uint16_t((uint32_t(*x) * _TOUCH_CALIBRATION_X) >> 16) + _TOUCH_OFFSET_X;
+      *y = uint16_t((uint32_t(*y) * _TOUCH_CALIBRATION_Y) >> 16) + _TOUCH_OFFSET_Y;
+    #endif
+  #endif
 
-  if (is_touched && calibration.orientation != TOUCH_ORIENTATION_NONE) {
-    *x = int16_t((int32_t(*x) * calibration.x) >> 16) + calibration.offset_x;
-    *y = int16_t((int32_t(*y) * calibration.y) >> 16) + calibration.offset_y;
-  }
+  #if HAS_DISPLAY_SLEEP
+    if (is_touched)
+      wakeUp();
+    else if (!isSleeping() && ELAPSED(millis(), next_sleep_ms) && ui.on_status_screen())
+      sleepTimeout();
+  #endif
+
   return is_touched;
 }
-Touch touch;
+
+#if HAS_DISPLAY_SLEEP
+
+  void Touch::sleepTimeout() {
+    #if HAS_LCD_BRIGHTNESS
+      ui.set_brightness(0);
+    #elif PIN_EXISTS(TFT_BACKLIGHT)
+      WRITE(TFT_BACKLIGHT_PIN, LOW);
+    #endif
+    next_sleep_ms = TSLP_SLEEPING;
+  }
+  void Touch::wakeUp() {
+    if (isSleeping()) {
+      #if HAS_LCD_BRIGHTNESS
+        ui.set_brightness(ui.brightness);
+      #elif PIN_EXISTS(TFT_BACKLIGHT)
+        WRITE(TFT_BACKLIGHT_PIN, HIGH);
+      #endif
+      next_touch_ms = millis() + 100;
+      safe_delay(20);
+    }
+    next_sleep_ms = ui.sleep_timeout_minutes ? next_millis(millis() + MIN_TO_MS(ui.sleep_timeout_minutes)) : 0;
+  }
+
+  bool MarlinUI::display_is_asleep() { return touch.isSleeping(); }
+  void MarlinUI::sleep_display(const bool sleep/*=true*/) {
+    if (!sleep) touch.wakeUp();
+  }
+
+#endif // HAS_DISPLAY_SLEEP
+
+#if HAS_SIM_TOUCH_RECTS
+
+  /**
+   * Simulator only: As the last stage of drawing a screen, send the touch control
+   * rectangles to the simulated panel so MarlinSimUI can overlay them on the screen.
+   * Sent with a custom panel command, only when the set of rectangles changes:
+   *   0xF5, count (16 bit), then x, y, width, height (16 bit each) per control.
+   * All values are big-endian bytes, like the CASET / RASET parameters.
+   */
+  void Touch::sim_touch_rects() {
+    static uint32_t last_hash = 0;
+    uint32_t hash = 2166136261UL ^ controls_count;   // FNV-1a over the geometry
+    for (uint16_t i = 0; i < controls_count; ++i) {
+      const touch_control_t &c = controls[i];
+      for (const uint16_t v : { c.x, c.y, c.width, c.height }) hash = (hash ^ v) * 16777619UL;
+    }
+    if (hash == last_hash) return;
+    last_hash = hash;
+
+    auto send16 = [](const uint16_t v) { TFT_IO::writeData(v >> 8); TFT_IO::writeData(v & 0xFF); };
+    TFT_IO::dataTransferBegin(DATASIZE_8BIT);
+    TFT_IO::writeReg(0xF5);
+    send16(controls_count);
+    for (uint16_t i = 0; i < controls_count; ++i) {
+      const touch_control_t &c = controls[i];
+      send16(c.x); send16(c.y); send16(c.width); send16(c.height);
+    }
+    TFT_IO::dataTransferEnd();
+  }
+
+#endif // HAS_SIM_TOUCH_RECTS
 
 bool MarlinUI::touch_pressed() {
   return touch.is_clicked();
-}
-
-void add_control(uint16_t x, uint16_t y, TouchControlType control_type, int32_t data, MarlinImage image, bool is_enabled, uint16_t color_enabled, uint16_t color_disabled) {
-  uint16_t width = Images[image].width;
-  uint16_t height = Images[image].height;
-  tft.canvas(x, y, width, height);
-  tft.add_image(0, 0, image, is_enabled ? color_enabled : color_disabled);
-  if (is_enabled)
-    touch.add_control(control_type, x, y, width, height, data);
 }
 
 #endif // TOUCH_SCREEN
