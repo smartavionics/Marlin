@@ -3687,6 +3687,8 @@
    */
   //#define SENSORLESS_HOMING // StallGuard capable drivers only
 
+  #define DIAG_JUMPERS_REMOVED
+
   #if ANY(SENSORLESS_HOMING, SENSORLESS_PROBING)
     // TMC2209, TMC2240: 0...255. Others: -64...63
     #define X_STALL_SENSITIVITY  8
